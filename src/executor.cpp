@@ -21,21 +21,22 @@ float arg_float_or(const std::unordered_map<std::string, std::string>& args, con
     return it == args.end() ? def : std::stof(it->second);
 }
 
-QueryRunResult run_joint_with_index(
+QueryRunResult run_bs_with_index(
     const std::vector<float>& query,
     const QueryPredicate& pred,
     const MetadataIndex& metadata,
     const IVectorIndex& index,
-    const JointSearchParams& params) {
+    const BridgingSearchParams& params) {
     const auto t0 = std::chrono::steady_clock::now();
     auto sel = metadata.evaluate(pred);
-    JointSearchStats stats;
-    auto top = index.joint_search(query, pred.topk, params, sel.candidate_bitmap, &stats);
+    BridgingSearchStats stats;
+    auto top = index.bridging_search(query, pred.topk, params, sel.candidate_bitmap, &stats);
     const auto t1 = std::chrono::steady_clock::now();
 
     QueryRunResult rr;
     rr.qid = pred.qid;
     rr.selectivity = sel.selectivity;
+    rr.chosen_mode = "bs";
     rr.topk = std::move(top);
     rr.latency_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     rr.bridge_expansions = stats.bridge_expansions;
@@ -55,9 +56,15 @@ static std::vector<SearchResult> topk_exact(
     for (int id : candidates) {
         out.push_back({id, l2_distance_sq(query, base[static_cast<size_t>(id)])});
     }
-    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.distance < b.distance; });
-    if (static_cast<int>(out.size()) > k) {
+    if (k > 0 && static_cast<int>(out.size()) > k) {
+        std::partial_sort(
+            out.begin(),
+            out.begin() + static_cast<size_t>(k),
+            out.end(),
+            [](const auto& a, const auto& b) { return a.distance < b.distance; });
         out.resize(static_cast<size_t>(k));
+    } else {
+        std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.distance < b.distance; });
     }
     return out;
 }
@@ -75,6 +82,7 @@ QueryRunResult PreFilterExecutor::run(
     QueryRunResult rr;
     rr.qid = pred.qid;
     rr.selectivity = sel.selectivity;
+    rr.chosen_mode = "pre_filter";
     rr.topk = std::move(top);
     rr.latency_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     return rr;
@@ -105,12 +113,13 @@ QueryRunResult PostFilterExecutor::run(
     QueryRunResult rr;
     rr.qid = pred.qid;
     rr.selectivity = sel.selectivity;
+    rr.chosen_mode = "post_filter";
     rr.topk = std::move(filtered);
     rr.latency_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     return rr;
 }
 
-QueryRunResult JointFilterExecutor::run(
+QueryRunResult BSExecutor::run(
     const std::vector<float>& query,
     const QueryPredicate& pred,
     const MetadataIndex& metadata,
@@ -158,6 +167,7 @@ QueryRunResult JointFilterExecutor::run(
     QueryRunResult rr;
     rr.qid = pred.qid;
     rr.selectivity = sel.selectivity;
+    rr.chosen_mode = "bs";
     rr.topk = std::move(good);
     rr.latency_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     return rr;
@@ -183,7 +193,7 @@ void write_results_csv(const std::string& path, const std::vector<QueryRunResult
     if (!out) {
         throw std::runtime_error("cannot write results csv: " + path);
     }
-    out << "qid,selectivity,latency_ms,ids,distances,bridge_expansions,bridge_discovered_pass\n";
+    out << "qid,selectivity,latency_ms,ids,distances,bridge_expansions,bridge_discovered_pass,chosen_mode\n";
     for (const auto& r : results) {
         out << r.qid << "," << r.selectivity << "," << r.latency_ms << ",\"";
         for (size_t i = 0; i < r.topk.size(); ++i) {
@@ -199,7 +209,7 @@ void write_results_csv(const std::string& path, const std::vector<QueryRunResult
             }
             out << r.topk[i].distance;
         }
-        out << "\"," << r.bridge_expansions << "," << r.bridge_discovered_pass << "\n";
+        out << "\"," << r.bridge_expansions << "," << r.bridge_discovered_pass << "," << r.chosen_mode << "\n";
     }
 }
 
@@ -300,7 +310,7 @@ void cmd_run(const std::unordered_map<std::string, std::string>& args) {
         for (size_t i = 0; i < run_n; ++i) {
             results.push_back(ex.run(queries[i], preds[i], metadata, base));
         }
-    } else if (mode == "post_filter" || mode == "joint_filter" || mode == "auto") {
+    } else if (mode == "post_filter" || mode == "bs" || mode == "auto") {
         auto idx = build_vector_index(args);
         const auto index_path_it = args.find("vector_index_path");
         const bool has_index_path = index_path_it != args.end() && !index_path_it->second.empty();
@@ -322,53 +332,60 @@ void cmd_run(const std::unordered_map<std::string, std::string>& args) {
             }
         }
 
-        const int overfetch_k = arg_int_or(args, "overfetch_k", 200);
-        JointSearchParams joint_params;
-        joint_params.ef_search = arg_int_or(args, "ef_search", joint_params.ef_search);
-        joint_params.bridge_budget = arg_int_or(args, "bridge_budget", joint_params.bridge_budget);
-        joint_params.bridge_budget_alpha = arg_float_or(args, "bridge_alpha", joint_params.bridge_budget_alpha);
-        joint_params.low_pass_ratio = arg_float_or(args, "bridge_rho", joint_params.low_pass_ratio);
-        joint_params.stagnation_limit = arg_int_or(args, "bridge_tau", joint_params.stagnation_limit);
-        joint_params.min_good_frontier = arg_int_or(args, "bridge_gmin", joint_params.min_good_frontier);
-        joint_params.low_selectivity_threshold = arg_float_or(
+        // Default 0 means dynamic overfetch estimated per query.
+        const int overfetch_k = arg_int_or(args, "overfetch_k", 0);
+        BridgingSearchParams bs_params;
+        bs_params.ef_search = arg_int_or(args, "ef_search", 0);
+        bs_params.bridge_budget = arg_int_or(args, "bridge_budget", bs_params.bridge_budget);
+        bs_params.bridge_budget_alpha = arg_float_or(args, "bridge_alpha", bs_params.bridge_budget_alpha);
+        bs_params.low_pass_ratio = arg_float_or(args, "bridge_rho", bs_params.low_pass_ratio);
+        bs_params.stagnation_limit = arg_int_or(args, "bridge_tau", bs_params.stagnation_limit);
+        bs_params.min_good_frontier = arg_int_or(args, "bridge_gmin", bs_params.min_good_frontier);
+        bs_params.low_selectivity_threshold = arg_float_or(
             args,
             "low_selectivity_threshold",
-            joint_params.low_selectivity_threshold);
-        joint_params.bridge_batch_size = arg_int_or(args, "bridge_batch", joint_params.bridge_batch_size);
-        joint_params.bridge_top_p0 = arg_int_or(args, "bridge_p0", joint_params.bridge_top_p0);
-        joint_params.bridge_beta = arg_float_or(args, "bridge_beta", joint_params.bridge_beta);
-        joint_params.bad_sample_size = arg_int_or(args, "bridge_sample", joint_params.bad_sample_size);
-        joint_params.per_bad_expand_max = arg_int_or(args, "bridge_cmax", joint_params.per_bad_expand_max);
-        joint_params.bad_lambda = arg_float_or(args, "bad_lambda", joint_params.bad_lambda);
-        joint_params.bad_mu = arg_float_or(args, "bad_mu", joint_params.bad_mu);
-        joint_params.bad_eta = arg_float_or(args, "bad_eta", joint_params.bad_eta);
-        joint_params.bridge_pass_ratio = arg_float_or(args, "bridge_pass_ratio", joint_params.bridge_pass_ratio);
-        joint_params.extra_entry_probe = arg_int_or(args, "extra_entry_probe", joint_params.extra_entry_probe);
-        joint_params.extra_entry_count = arg_int_or(args, "extra_entry_count", joint_params.extra_entry_count);
-        joint_params.upper_level_pass_bias = arg_float_or(args, "upper_level_pass_bias", joint_params.upper_level_pass_bias);
-        joint_params.max_bad_heap_size = arg_int_or(args, "max_bad_heap_size", joint_params.max_bad_heap_size);
-        joint_params.good_two_hop_top = arg_int_or(args, "good_two_hop_top", joint_params.good_two_hop_top);
-        joint_params.good_two_hop_cap = arg_int_or(args, "good_two_hop_cap", joint_params.good_two_hop_cap);
-        joint_params.adaptive_depth_stall = arg_int_or(args, "bridge_depth_stall", joint_params.adaptive_depth_stall);
-        joint_params.adaptive_depth_max = arg_int_or(args, "bridge_depth_max", joint_params.adaptive_depth_max);
-        joint_params.adaptive_hop_width = arg_int_or(args, "bridge_hop_width", joint_params.adaptive_hop_width);
-        joint_params.reseed_stall_threshold = arg_int_or(args, "bridge_reseed_stall", joint_params.reseed_stall_threshold);
-        joint_params.reseed_sample_size = arg_int_or(args, "bridge_reseed_sample", joint_params.reseed_sample_size);
-        joint_params.reseed_max_rounds = arg_int_or(args, "bridge_reseed_rounds", joint_params.reseed_max_rounds);
+            bs_params.low_selectivity_threshold);
+        bs_params.bridge_batch_size = arg_int_or(args, "bridge_batch", bs_params.bridge_batch_size);
+        bs_params.bridge_top_p0 = arg_int_or(args, "bridge_p0", bs_params.bridge_top_p0);
+        bs_params.bridge_expand_pass_ratio = arg_float_or(args, "bridge_expand_pass_ratio", bs_params.bridge_expand_pass_ratio);
+        bs_params.bad_sample_size = arg_int_or(args, "bridge_sample", bs_params.bad_sample_size);
+        bs_params.per_bad_expand_max = arg_int_or(args, "bridge_cmax", bs_params.per_bad_expand_max);
+        bs_params.bad_beta = arg_float_or(args, "bad_beta", bs_params.bad_beta);
+        bs_params.bad_gamma = arg_float_or(args, "bad_gamma", bs_params.bad_gamma);
+        bs_params.bad_theta = arg_float_or(args, "bad_theta", bs_params.bad_theta);
+        bs_params.bridge_pass_ratio = arg_float_or(args, "bridge_pass_ratio", bs_params.bridge_pass_ratio);
+        bs_params.extra_entry_probe = arg_int_or(args, "extra_entry_probe", bs_params.extra_entry_probe);
+        bs_params.extra_entry_count = arg_int_or(args, "extra_entry_count", bs_params.extra_entry_count);
+        bs_params.upper_level_pass_bias = arg_float_or(args, "upper_level_pass_bias", bs_params.upper_level_pass_bias);
+        bs_params.max_bad_heap_size = arg_int_or(args, "max_bad_heap_size", bs_params.max_bad_heap_size);
+        bs_params.good_two_hop_top = arg_int_or(args, "good_two_hop_top", bs_params.good_two_hop_top);
+        bs_params.good_two_hop_cap = arg_int_or(args, "good_two_hop_cap", bs_params.good_two_hop_cap);
+        bs_params.adaptive_depth_stall = arg_int_or(args, "bridge_depth_stall", bs_params.adaptive_depth_stall);
+        bs_params.adaptive_depth_max = arg_int_or(args, "bridge_depth_max", bs_params.adaptive_depth_max);
+        bs_params.adaptive_hop_width = arg_int_or(args, "bridge_hop_width", bs_params.adaptive_hop_width);
+        bs_params.reseed_stall_threshold = arg_int_or(args, "bridge_reseed_stall", bs_params.reseed_stall_threshold);
+        bs_params.reseed_sample_size = arg_int_or(args, "bridge_reseed_sample", bs_params.reseed_sample_size);
+        bs_params.reseed_max_rounds = arg_int_or(args, "bridge_reseed_rounds", bs_params.reseed_max_rounds);
 
         if (mode == "post_filter") {
-            PostFilterExecutor ex(overfetch_k);
+            Planner planner(Planner::Config{});
             for (size_t i = 0; i < run_n; ++i) {
+                int query_overfetch_k = overfetch_k;
+                if (query_overfetch_k <= 0) {
+                    const auto sel = metadata.evaluate(preds[i]);
+                    query_overfetch_k = planner.estimate_overfetch_k(preds[i].topk, base.size(), sel.selectivity);
+                }
+                PostFilterExecutor ex(std::max(1, query_overfetch_k));
                 results.push_back(ex.run(queries[i], preds[i], metadata, *idx));
             }
-        } else if (mode == "joint_filter") {
-            if (idx->supports_joint_filter()) {
+        } else if (mode == "bs") {
+            if (idx->supports_bridging_search()) {
                 for (size_t i = 0; i < run_n; ++i) {
-                    results.push_back(run_joint_with_index(queries[i], preds[i], metadata, *idx, joint_params));
+                    results.push_back(run_bs_with_index(queries[i], preds[i], metadata, *idx, bs_params));
                 }
             } else {
-                const int bridge_budget = joint_params.bridge_budget;
-                JointFilterExecutor ex(overfetch_k, bridge_budget);
+                const int bridge_budget = bs_params.bridge_budget;
+                BSExecutor ex(overfetch_k, bridge_budget);
                 for (size_t i = 0; i < run_n; ++i) {
                     results.push_back(ex.run(queries[i], preds[i], metadata, *idx));
                 }
@@ -382,100 +399,251 @@ void cmd_run(const std::unordered_map<std::string, std::string>& args) {
             planner_cfg.probe_max = arg_int_or(args, "planner_probe_max", planner_cfg.probe_max);
             planner_cfg.post_target_pass_multiplier =
                 arg_float_or(args, "planner_post_gamma", planner_cfg.post_target_pass_multiplier);
+            planner_cfg.post_gamma_min = arg_float_or(args, "planner_post_gamma_min", planner_cfg.post_gamma_min);
+            planner_cfg.post_gamma_max = arg_float_or(args, "planner_post_gamma_max", planner_cfg.post_gamma_max);
+            planner_cfg.post_gamma_selectivity_scale =
+                arg_float_or(args, "planner_post_gamma_scale", planner_cfg.post_gamma_selectivity_scale);
             planner_cfg.post_fill_threshold =
                 arg_float_or(args, "planner_post_fill_threshold", planner_cfg.post_fill_threshold);
-            planner_cfg.fallback_to_joint_on_shortfall =
-                arg_int_or(args, "planner_fallback_joint", planner_cfg.fallback_to_joint_on_shortfall ? 1 : 0) != 0;
+            planner_cfg.post_fill_threshold_min =
+                arg_float_or(args, "planner_post_fill_min", planner_cfg.post_fill_threshold_min);
+            planner_cfg.post_fill_threshold_max =
+                arg_float_or(args, "planner_post_fill_max", planner_cfg.post_fill_threshold_max);
+            planner_cfg.post_fill_selectivity_center =
+                arg_float_or(args, "planner_post_fill_center", planner_cfg.post_fill_selectivity_center);
+            planner_cfg.post_fill_selectivity_scale =
+                arg_float_or(args, "planner_post_fill_scale", planner_cfg.post_fill_selectivity_scale);
+            planner_cfg.fallback_to_bs_on_shortfall =
+                arg_int_or(args, "planner_fallback_bs", planner_cfg.fallback_to_bs_on_shortfall ? 1 : 0) != 0;
             planner_cfg.fallback_to_pre_on_shortfall =
                 arg_int_or(args, "planner_fallback_pre", planner_cfg.fallback_to_pre_on_shortfall ? 1 : 0) != 0;
-            planner_cfg.joint_template = joint_params;
+            planner_cfg.pre_candidate_threshold =
+                arg_int_or(args, "planner_pre_candidate_threshold", planner_cfg.pre_candidate_threshold);
+            planner_cfg.pre_candidate_threshold_ratio =
+                arg_float_or(args, "planner_pre_candidate_ratio", planner_cfg.pre_candidate_threshold_ratio);
+            planner_cfg.pre_candidate_threshold_min =
+                arg_int_or(args, "planner_pre_candidate_min", planner_cfg.pre_candidate_threshold_min);
+            planner_cfg.pre_candidate_threshold_max =
+                arg_int_or(args, "planner_pre_candidate_max", planner_cfg.pre_candidate_threshold_max);
+            planner_cfg.bs_template = bs_params;
             Planner planner(planner_cfg);
 
             const auto forced_it = args.find("force_executor");
             const bool forced = forced_it != args.end() && !forced_it->second.empty();
-            const ExecutorMode forced_mode = forced ? parse_executor_mode(forced_it->second) : ExecutorMode::kJoint;
-
-            PreFilterExecutor pre;
+            const ExecutorMode forced_mode = forced ? parse_executor_mode(forced_it->second) : ExecutorMode::kBS;
             const size_t alive_count = metadata.count_alive();
 
             for (size_t i = 0; i < run_n; ++i) {
+                const auto eval_t0 = std::chrono::steady_clock::now();
+                const auto sel = metadata.evaluate(preds[i]);
+                const auto eval_t1 = std::chrono::steady_clock::now();
+
                 Planner::Decision decision;
+                std::vector<SearchResult> probe_ann;
+                int probe_search_k = 0;
                 if (forced) {
                     decision.mode = forced_mode;
                     decision.overfetch_k = overfetch_k;
-                    decision.joint_params = joint_params;
-                    decision.fallback_to_joint = false;
+                    decision.bs_params = bs_params;
+                    decision.fallback_to_bs = false;
+                    decision.fallback_to_pre = false;
                 } else {
-                    const int probe_k = planner.compute_probe_k(preds[i].topk, alive_count);
-                    const auto probe_ann = idx->overfetch_search(queries[i], probe_k);
-                    int pass_in_probe = 0;
-                    for (const auto& r : probe_ann) {
-                        if (metadata.matches(r.id, preds[i])) {
-                            ++pass_in_probe;
-                        }
-                    }
+                    if (planner.should_route_pre_without_probe(alive_count, sel.selectivity)) {
+                        decision.mode = ExecutorMode::kPre;
+                        decision.overfetch_k = overfetch_k;
+                        decision.bs_params = bs_params;
+                        decision.fallback_to_bs = false;
+                        decision.fallback_to_pre = false;
+                    } else {
+                        const int probe_k = planner.compute_probe_k(preds[i].topk, alive_count);
+                        const int overfetch_est =
+                            planner.estimate_overfetch_k(preds[i].topk, alive_count, sel.selectivity);
+                        probe_search_k = std::max(probe_k, overfetch_est);
+                        probe_ann = idx->overfetch_search(queries[i], probe_search_k);
 
-                    const auto sel = metadata.evaluate(preds[i]).selectivity;
-                    Planner::QueryFeatures f;
-                    f.dataset_size = alive_count;
-                    f.topk = preds[i].topk;
-                    f.selectivity = sel;
-                    f.probe_pass_rate =
-                        static_cast<float>(pass_in_probe) / static_cast<float>(std::max(1, static_cast<int>(probe_ann.size())));
-                    decision = planner.decide(f);
+                        int pass_in_probe = 0;
+                        for (const auto& r : probe_ann) {
+                            if (metadata.matches(r.id, preds[i])) {
+                                ++pass_in_probe;
+                            }
+                        }
+
+                        Planner::QueryFeatures f;
+                        f.dataset_size = alive_count;
+                        f.topk = preds[i].topk;
+                        f.selectivity = sel.selectivity;
+                        f.probe_pass_rate = static_cast<float>(pass_in_probe)
+                            / static_cast<float>(std::max(1, static_cast<int>(probe_ann.size())));
+                        decision = planner.decide(f);
+
+                        // Scheme A: do not fallback to BS after post shortfall.
+                        decision.fallback_to_bs = false;
+                        decision.fallback_to_pre = true;
+                    }
                 }
 
                 const ExecutorMode chosen = decision.mode;
+                QueryRunResult rr;
+                rr.qid = preds[i].qid;
+                rr.selectivity = sel.selectivity;
+                rr.chosen_mode = to_string(chosen);
+                const auto exec_t0 = std::chrono::steady_clock::now();
+
                 if (chosen == ExecutorMode::kPre) {
-                    results.push_back(pre.run(queries[i], preds[i], metadata, base));
+                    rr.topk = topk_exact(queries[i], sel.candidate_ids, base, preds[i].topk);
                 } else if (chosen == ExecutorMode::kPost) {
-                    PostFilterExecutor planned_post(std::max(preds[i].topk, decision.overfetch_k));
-                    QueryRunResult rr = planned_post.run(queries[i], preds[i], metadata, *idx);
+                    const int planned_k = std::max(preds[i].topk, decision.overfetch_k);
+                    const std::vector<SearchResult>* ann_ptr = nullptr;
+                    std::vector<SearchResult> ann_local;
+                    if (!probe_ann.empty() && probe_search_k >= planned_k) {
+                        ann_ptr = &probe_ann;
+                    } else {
+                        ann_local = idx->overfetch_search(queries[i], planned_k);
+                        ann_ptr = &ann_local;
+                    }
+
+                    rr.topk.reserve(static_cast<size_t>(preds[i].topk));
+                    for (const auto& r : *ann_ptr) {
+                        if (metadata.matches(r.id, preds[i])) {
+                            rr.topk.push_back(r);
+                            if (static_cast<int>(rr.topk.size()) >= preds[i].topk) {
+                                break;
+                            }
+                        }
+                    }
+
                     if (
-                        decision.fallback_to_joint
+                        decision.fallback_to_bs
                         && static_cast<int>(rr.topk.size()) < preds[i].topk) {
-                        if (idx->supports_joint_filter()) {
-                            QueryRunResult joint_rr =
-                                run_joint_with_index(queries[i], preds[i], metadata, *idx, decision.joint_params);
-                            joint_rr.latency_ms += rr.latency_ms;
-                            rr = std::move(joint_rr);
+                        if (idx->supports_bridging_search()) {
+                            BridgingSearchStats stats;
+                            rr.topk = idx->bridging_search(
+                                queries[i],
+                                preds[i].topk,
+                                decision.bs_params,
+                                sel.candidate_bitmap,
+                                &stats);
+                            rr.bridge_expansions = stats.bridge_expansions;
+                            rr.bridge_discovered_pass = stats.bridge_discovered_pass;
                         } else {
-                            JointFilterExecutor fallback_joint(
-                                std::max(preds[i].topk, decision.overfetch_k),
-                                decision.joint_params.bridge_budget);
-                            QueryRunResult joint_rr = fallback_joint.run(queries[i], preds[i], metadata, *idx);
-                            joint_rr.latency_ms += rr.latency_ms;
-                            rr = std::move(joint_rr);
+                            const int fetch_k = std::max(planned_k, preds[i].topk + decision.bs_params.bridge_budget);
+                            const auto ann = idx->overfetch_search(queries[i], fetch_k);
+                            std::vector<SearchResult> good;
+                            good.reserve(static_cast<size_t>(preds[i].topk));
+                            std::vector<SearchResult> bad;
+                            bad.reserve(static_cast<size_t>(decision.bs_params.bridge_budget));
+
+                            for (const auto& r : ann) {
+                                if (metadata.matches(r.id, preds[i])) {
+                                    good.push_back(r);
+                                    if (static_cast<int>(good.size()) >= preds[i].topk) {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                if (static_cast<int>(bad.size()) < decision.bs_params.bridge_budget) {
+                                    bad.push_back(r);
+                                }
+                            }
+
+                            if (static_cast<int>(good.size()) < preds[i].topk && !bad.empty()) {
+                                for (const auto& r : ann) {
+                                    if (metadata.matches(r.id, preds[i])) {
+                                        continue;
+                                    }
+                                    if (
+                                        std::find_if(
+                                            bad.begin(),
+                                            bad.end(),
+                                            [&](const SearchResult& x) { return x.id == r.id; }) != bad.end()) {
+                                        continue;
+                                    }
+                                    if (static_cast<int>(bad.size()) >= decision.bs_params.bridge_budget) {
+                                        break;
+                                    }
+                                    bad.push_back(r);
+                                }
+                            }
+
+                            rr.topk = std::move(good);
                         }
                     }
                     if (decision.fallback_to_pre && static_cast<int>(rr.topk.size()) < preds[i].topk) {
-                        QueryRunResult pre_rr = pre.run(queries[i], preds[i], metadata, base);
-                        pre_rr.latency_ms += rr.latency_ms;
-                        rr = std::move(pre_rr);
+                        rr.topk = topk_exact(queries[i], sel.candidate_ids, base, preds[i].topk);
+                        rr.bridge_expansions = 0;
+                        rr.bridge_discovered_pass = 0;
                     }
-                    results.push_back(std::move(rr));
                 } else {
-                    if (idx->supports_joint_filter()) {
-                        QueryRunResult rr = run_joint_with_index(queries[i], preds[i], metadata, *idx, decision.joint_params);
+                    if (idx->supports_bridging_search()) {
+                        BridgingSearchStats stats;
+                        rr.topk = idx->bridging_search(
+                            queries[i],
+                            preds[i].topk,
+                            decision.bs_params,
+                            sel.candidate_bitmap,
+                            &stats);
+                        rr.bridge_expansions = stats.bridge_expansions;
+                        rr.bridge_discovered_pass = stats.bridge_discovered_pass;
                         if (decision.fallback_to_pre && static_cast<int>(rr.topk.size()) < preds[i].topk) {
-                            QueryRunResult pre_rr = pre.run(queries[i], preds[i], metadata, base);
-                            pre_rr.latency_ms += rr.latency_ms;
-                            rr = std::move(pre_rr);
+                            rr.topk = topk_exact(queries[i], sel.candidate_ids, base, preds[i].topk);
+                            rr.bridge_expansions = 0;
+                            rr.bridge_discovered_pass = 0;
                         }
-                        results.push_back(std::move(rr));
                     } else {
-                        JointFilterExecutor planned_joint(
-                            std::max(preds[i].topk, decision.overfetch_k),
-                            decision.joint_params.bridge_budget);
-                        QueryRunResult rr = planned_joint.run(queries[i], preds[i], metadata, *idx);
-                        if (decision.fallback_to_pre && static_cast<int>(rr.topk.size()) < preds[i].topk) {
-                            QueryRunResult pre_rr = pre.run(queries[i], preds[i], metadata, base);
-                            pre_rr.latency_ms += rr.latency_ms;
-                            rr = std::move(pre_rr);
+                        const int planned_k = std::max(preds[i].topk, decision.overfetch_k);
+                        const int fetch_k = std::max(planned_k, preds[i].topk + decision.bs_params.bridge_budget);
+                        const auto ann = idx->overfetch_search(queries[i], fetch_k);
+
+                        std::vector<SearchResult> good;
+                        good.reserve(static_cast<size_t>(preds[i].topk));
+                        std::vector<SearchResult> bad;
+                        bad.reserve(static_cast<size_t>(decision.bs_params.bridge_budget));
+
+                        for (const auto& r : ann) {
+                            if (metadata.matches(r.id, preds[i])) {
+                                good.push_back(r);
+                                if (static_cast<int>(good.size()) >= preds[i].topk) {
+                                    break;
+                                }
+                                continue;
+                            }
+                            if (static_cast<int>(bad.size()) < decision.bs_params.bridge_budget) {
+                                bad.push_back(r);
+                            }
                         }
-                        results.push_back(std::move(rr));
+
+                        if (static_cast<int>(good.size()) < preds[i].topk && !bad.empty()) {
+                            for (const auto& r : ann) {
+                                if (metadata.matches(r.id, preds[i])) {
+                                    continue;
+                                }
+                                if (
+                                    std::find_if(
+                                        bad.begin(),
+                                        bad.end(),
+                                        [&](const SearchResult& x) { return x.id == r.id; }) != bad.end()) {
+                                    continue;
+                                }
+                                if (static_cast<int>(bad.size()) >= decision.bs_params.bridge_budget) {
+                                    break;
+                                }
+                                bad.push_back(r);
+                            }
+                        }
+
+                        rr.topk = std::move(good);
+                        if (decision.fallback_to_pre && static_cast<int>(rr.topk.size()) < preds[i].topk) {
+                            rr.topk = topk_exact(queries[i], sel.candidate_ids, base, preds[i].topk);
+                            rr.bridge_expansions = 0;
+                            rr.bridge_discovered_pass = 0;
+                        }
                     }
                 }
+
+                const auto exec_t1 = std::chrono::steady_clock::now();
+                rr.latency_ms = std::chrono::duration<double, std::milli>(eval_t1 - eval_t0).count()
+                    + std::chrono::duration<double, std::milli>(exec_t1 - exec_t0).count();
+                results.push_back(std::move(rr));
             }
         }
     } else {

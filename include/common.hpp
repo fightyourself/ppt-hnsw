@@ -17,6 +17,10 @@
 #include <utility>
 #include <vector>
 
+#if defined(__AVX2__) || defined(__AVX512F__)
+#include <immintrin.h>
+#endif
+
 namespace ppt {
 
 struct SearchResult {
@@ -70,12 +74,65 @@ inline float l2_distance_sq(const std::vector<float>& a, const std::vector<float
     if (a.size() != b.size()) {
         throw std::runtime_error("vector dimension mismatch");
     }
+
+#if defined(__AVX512F__)
+    const float* pa = a.data();
+    const float* pb = b.data();
+    const size_t n = a.size();
+    size_t i = 0;
+    __m512 sum = _mm512_setzero_ps();
+
+    for (; i + 16 <= n; i += 16) {
+        const __m512 va = _mm512_loadu_ps(pa + i);
+        const __m512 vb = _mm512_loadu_ps(pb + i);
+        const __m512 diff = _mm512_sub_ps(va, vb);
+        sum = _mm512_fmadd_ps(diff, diff, sum);
+    }
+
+    alignas(64) float lane[16];
+    _mm512_store_ps(lane, sum);
+    float acc = 0.0f;
+    for (float v : lane) {
+        acc += v;
+    }
+    for (; i < n; ++i) {
+        const float d = pa[i] - pb[i];
+        acc += d * d;
+    }
+    return acc;
+#elif defined(__AVX2__)
+    const float* pa = a.data();
+    const float* pb = b.data();
+    const size_t n = a.size();
+    size_t i = 0;
+    __m256 sum = _mm256_setzero_ps();
+
+    for (; i + 8 <= n; i += 8) {
+        const __m256 va = _mm256_loadu_ps(pa + i);
+        const __m256 vb = _mm256_loadu_ps(pb + i);
+        const __m256 diff = _mm256_sub_ps(va, vb);
+        sum = _mm256_fmadd_ps(diff, diff, sum);
+    }
+
+    alignas(32) float lane[8];
+    _mm256_store_ps(lane, sum);
+    float acc = 0.0f;
+    for (float v : lane) {
+        acc += v;
+    }
+    for (; i < n; ++i) {
+        const float d = pa[i] - pb[i];
+        acc += d * d;
+    }
+    return acc;
+#else
     float acc = 0.0f;
     for (size_t i = 0; i < a.size(); ++i) {
         const float d = a[i] - b[i];
         acc += d * d;
     }
     return acc;
+#endif
 }
 
 }  // namespace ppt

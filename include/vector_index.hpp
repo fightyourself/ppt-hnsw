@@ -14,7 +14,7 @@ class IndexHNSWFlat;
 
 namespace ppt {
 
-struct JointSearchParams {
+struct BridgingSearchParams {
     int ef_search = 64;
     int bridge_budget = 100;
     float bridge_budget_alpha = 0.6f;
@@ -26,13 +26,13 @@ struct JointSearchParams {
 
     int bridge_batch_size = 2;
     int bridge_top_p0 = 8;
-    float bridge_beta = 0.2f;
+    float bridge_expand_pass_ratio = 0.2f;
     int bad_sample_size = 16;
     int per_bad_expand_max = 2;
 
-    float bad_lambda = 0.6f;
-    float bad_mu = 0.3f;
-    float bad_eta = 0.4f;
+    float bad_beta = 0.6f;
+    float bad_gamma = 0.3f;
+    float bad_theta = 0.4f;
     float bridge_pass_ratio = 0.2f;
 
     int extra_entry_probe = 0;
@@ -52,7 +52,7 @@ struct JointSearchParams {
     int reseed_max_rounds = 4;
 };
 
-struct JointSearchStats {
+struct BridgingSearchStats {
     int bridge_expansions = 0;
     int bridge_discovered_pass = 0;
 };
@@ -63,13 +63,13 @@ public:
     virtual void build(const std::vector<std::vector<float>>& vectors) = 0;
     virtual std::vector<SearchResult> search(const std::vector<float>& query, int k) const = 0;
     virtual std::vector<SearchResult> overfetch_search(const std::vector<float>& query, int overfetch_k) const = 0;
-    virtual bool supports_joint_filter() const { return false; }
-    virtual std::vector<SearchResult> joint_search(
+    virtual bool supports_bridging_search() const { return false; }
+    virtual std::vector<SearchResult> bridging_search(
         const std::vector<float>& query,
         int k,
-        const JointSearchParams& params,
+        const BridgingSearchParams& params,
         const Bitmap& candidate_bitmap,
-        JointSearchStats* stats = nullptr) const;
+        BridgingSearchStats* stats = nullptr) const;
     virtual bool supports_persistence() const { return false; }
     virtual void save(const std::string& path) const;
     virtual void load(const std::string& path);
@@ -85,22 +85,22 @@ private:
     std::vector<std::vector<float>> vectors_;
 };
 
-class HnswlibJointIndex final : public IVectorIndex {
+class HnswlibBSIndex final : public IVectorIndex {
 public:
-    HnswlibJointIndex(int M = 32, int ef_construction = 200, int ef_search = 64);
-    ~HnswlibJointIndex() override;
+    HnswlibBSIndex(int M = 32, int ef_construction = 200, int ef_search = 64);
+    ~HnswlibBSIndex() override;
 
     void build(const std::vector<std::vector<float>>& vectors) override;
     std::vector<SearchResult> search(const std::vector<float>& query, int k) const override;
     std::vector<SearchResult> overfetch_search(const std::vector<float>& query, int overfetch_k) const override;
 
-    std::vector<SearchResult> joint_search(
+    std::vector<SearchResult> bridging_search(
         const std::vector<float>& query,
         int k,
-        const JointSearchParams& params,
+        const BridgingSearchParams& params,
         const Bitmap& candidate_bitmap,
-        JointSearchStats* stats = nullptr) const override;
-    bool supports_joint_filter() const override { return true; }
+        BridgingSearchStats* stats = nullptr) const override;
+    bool supports_bridging_search() const override { return true; }
     bool supports_persistence() const override { return true; }
     void save(const std::string& path) const override;
     void load(const std::string& path) override;

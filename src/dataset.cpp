@@ -1,27 +1,6 @@
 #include "dataset.hpp"
 
-#include <filesystem>
-#include <random>
-
 namespace ppt {
-
-static std::string must_arg(const std::unordered_map<std::string, std::string>& args, const std::string& key) {
-    const auto it = args.find(key);
-    if (it == args.end() || it->second.empty()) {
-        throw std::runtime_error("missing required arg: --" + key);
-    }
-    return it->second;
-}
-
-static int arg_int(const std::unordered_map<std::string, std::string>& args, const std::string& key, int def) {
-    const auto it = args.find(key);
-    return it == args.end() ? def : std::stoi(it->second);
-}
-
-static float arg_float(const std::unordered_map<std::string, std::string>& args, const std::string& key, float def) {
-    const auto it = args.find(key);
-    return it == args.end() ? def : std::stof(it->second);
-}
 
 std::vector<std::vector<float>> read_fvecs(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
@@ -170,65 +149,6 @@ std::vector<QueryPredicate> read_query_predicates_csv(const std::string& path) {
         out.push_back(std::move(q));
     }
     return out;
-}
-
-void cmd_prepare(const std::unordered_map<std::string, std::string>& args) {
-    const auto base_path = must_arg(args, "base_fvecs");
-    const auto query_path = must_arg(args, "query_fvecs");
-    const auto out_dir = must_arg(args, "out_dir");
-
-    const int tag_vocab = arg_int(args, "tag_vocab", 256);
-    const int tags_per_object = arg_int(args, "tags_per_object", 3);
-    const int topk = arg_int(args, "topk", 10);
-    const int seed = arg_int(args, "seed", 42);
-    const float range_width = arg_float(args, "range_width", 0.2f);
-
-    auto base = read_fvecs(base_path);
-    auto queries = read_fvecs(query_path);
-    std::mt19937 rng(seed);
-    std::uniform_int_distribution<int> tag_dist(0, std::max(tag_vocab - 1, 0));
-    std::uniform_real_distribution<float> val_dist(0.0f, 1.0f);
-
-    std::vector<ObjectMeta> objects;
-    objects.reserve(base.size());
-    for (size_t i = 0; i < base.size(); ++i) {
-        ObjectMeta o;
-        o.id = static_cast<int>(i);
-        std::unordered_set<int> used;
-        while (static_cast<int>(o.tags.size()) < tags_per_object) {
-            const int t = tag_dist(rng);
-            if (used.insert(t).second) {
-                o.tags.push_back(t);
-            }
-        }
-        o.numeric_value = val_dist(rng);
-        objects.push_back(std::move(o));
-    }
-
-    std::vector<QueryPredicate> predicates;
-    predicates.reserve(queries.size());
-    for (size_t qi = 0; qi < queries.size(); ++qi) {
-        QueryPredicate q;
-        q.qid = static_cast<int>(qi);
-        q.topk = topk;
-        q.must_tags.push_back(tag_dist(rng));
-        if ((qi % 3) == 0) {
-            q.must_tags.push_back(tag_dist(rng));
-        }
-        if ((qi % 5) == 0) {
-            q.must_not_tags.push_back(tag_dist(rng));
-        }
-        const float center = val_dist(rng);
-        q.num_low = std::max(0.0f, center - range_width / 2.0f);
-        q.num_high = std::min(1.0f, center + range_width / 2.0f);
-        predicates.push_back(std::move(q));
-    }
-
-    std::filesystem::create_directories(out_dir);
-    write_object_meta_csv(out_dir + "/object_meta.csv", objects);
-    write_query_predicates_csv(out_dir + "/query_predicates.csv", predicates);
-
-    std::cout << "prepare done: generated object_meta.csv and query_predicates.csv in " << out_dir << "\n";
 }
 
 }  // namespace ppt

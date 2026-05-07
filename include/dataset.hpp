@@ -32,6 +32,4 @@ void write_query_predicates_csv(const std::string& path, const std::vector<Query
 std::vector<ObjectMeta> read_object_meta_csv(const std::string& path);
 std::vector<QueryPredicate> read_query_predicates_csv(const std::string& path);
 
-void cmd_prepare(const std::unordered_map<std::string, std::string>& args);
-
 }  // namespace ppt

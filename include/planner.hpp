@@ -8,7 +8,7 @@ namespace ppt {
 enum class ExecutorMode {
     kPre,
     kPost,
-    kJoint,
+    kBS,
 };
 
 class Planner {
@@ -28,24 +28,35 @@ public:
         float post_target_pass_multiplier = 2.0f;
         float post_overfetch_min_scale = 2.0f;
         float post_overfetch_max_scale = 6.0f;
+        float post_gamma_min = 2.0f;
+        float post_gamma_max = 4.0f;
+        float post_gamma_selectivity_scale = 20.0f;
+        float post_fill_threshold_min = 1.2f;
+        float post_fill_threshold_max = 2.0f;
+        float post_fill_selectivity_center = 0.03f;
+        float post_fill_selectivity_scale = 8.0f;
 
-        float joint_ef_scale = 18.0f;
-        int joint_ef_min = 64;
-        int joint_ef_max = 384;
-        float joint_bridge_budget_scale = 1.2f;
-        int joint_bridge_budget_min = 64;
-        int joint_bridge_budget_max = 512;
+        float bs_ef_scale = 18.0f;
+        int bs_ef_min = 64;
+        int bs_ef_max = 384;
+        float bs_bridge_budget_scale = 1.2f;
+        int bs_bridge_budget_min = 64;
+        int bs_bridge_budget_max = 512;
 
         float post_fill_threshold = 1.5f;
-        bool fallback_to_joint_on_shortfall = true;
+        bool fallback_to_bs_on_shortfall = true;
         bool fallback_to_pre_on_shortfall = true;
+        int pre_candidate_threshold = 5000;
+        float pre_candidate_threshold_ratio = 0.02f;
+        int pre_candidate_threshold_min = 5000;
+        int pre_candidate_threshold_max = 40000;
 
         // If probe pass rate is far below selectivity, ANN is likely on a wrong manifold.
-        // Route directly to pre-filter to avoid joint + pre double cost.
+        // Route directly to pre-filter to avoid BS + pre double cost.
         float pre_probe_pass_rate_threshold = 0.01f;
         float pre_probe_selectivity_ratio_threshold = 0.25f;
 
-        JointSearchParams joint_template;
+        BridgingSearchParams bs_template;
     };
 
     struct QueryFeatures {
@@ -56,11 +67,11 @@ public:
     };
 
     struct Decision {
-        ExecutorMode mode = ExecutorMode::kJoint;
+        ExecutorMode mode = ExecutorMode::kBS;
         int overfetch_probe = 0;
         int overfetch_k = 0;
-        JointSearchParams joint_params;
-        bool fallback_to_joint = true;
+        BridgingSearchParams bs_params;
+        bool fallback_to_bs = true;
         bool fallback_to_pre = true;
         float confidence = 0.0f;
     };
@@ -68,6 +79,8 @@ public:
     explicit Planner(Config config) : config_(std::move(config)) {}
 
     int compute_probe_k(int topk, size_t dataset_size) const;
+    int estimate_overfetch_k(int topk, size_t dataset_size, float selectivity) const;
+    bool should_route_pre_without_probe(size_t dataset_size, float selectivity) const;
     Decision decide(const QueryFeatures& features) const;
 
 private:

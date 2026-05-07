@@ -30,22 +30,20 @@ static void print_usage() {
     std::cout
         << "ppt_cli <command> [args]\n\n"
         << "Commands:\n"
-        << "  prepare        Build synthetic metadata and query predicates\n"
         << "  metadata_build Build and persist metadata index\n"
         << "  metadata_eval  Evaluate predicates and write selectivity\n"
         << "  run            Run ground_truth/pre_filter/post_filter\n"
         << "  eval           Compute recall-latency metrics\n\n"
         << "Examples:\n"
-        << "  ppt_cli prepare --base_fvecs sift_base.fvecs --query_fvecs sift_query.fvecs --out_dir ./outputs\n"
-        << "  ppt_cli metadata_build --meta_csv ./outputs/object_meta.csv --out_index ./outputs/meta.idx\n"
-        << "  ppt_cli metadata_eval --meta_csv ./outputs/object_meta.csv --pred_csv ./outputs/query_predicates.csv --out_csv ./outputs/selectivity.csv\n"
-        << "  ppt_cli metadata_eval --meta_index ./outputs/meta.idx --pred_csv ./outputs/query_predicates.csv --out_csv ./outputs/selectivity.csv\n"
-        << "  ppt_cli run --mode ground_truth --base_fvecs sift_base.fvecs --query_fvecs sift_query.fvecs --meta_csv ./outputs/object_meta.csv --pred_csv ./outputs/query_predicates.csv --out_csv ./outputs/gt.csv\n"
-        << "  ppt_cli run --mode pre_filter --base_fvecs sift_base.fvecs --query_fvecs sift_query.fvecs --meta_index ./outputs/meta.idx --pred_csv ./outputs/query_predicates.csv --out_csv ./outputs/pre.csv\n"
-        << "  ppt_cli run --mode post_filter --vector_index faiss_hnsw --vector_index_path ./outputs/hnsw.faiss --overfetch_k 200 --base_fvecs sift_base.fvecs --query_fvecs sift_query.fvecs --meta_csv ./outputs/object_meta.csv --pred_csv ./outputs/query_predicates.csv --out_csv ./outputs/post.csv\n"
-        << "  ppt_cli run --mode joint_filter --vector_index hnswlib_joint --vector_index_path ./outputs/hnsw_joint.bin --ef_search 128 --bridge_budget 100 --bridge_alpha 0.6 --bridge_rho 0.15 --bridge_tau 8 --bridge_batch 2 --bridge_p0 8 --base_fvecs sift_base.fvecs --query_fvecs sift_query.fvecs --meta_index ./outputs/meta.idx --pred_csv ./outputs/query_predicates.csv --out_csv ./outputs/joint.csv\n"
-        << "  ppt_cli run --mode auto --vector_index hnswlib_joint --vector_index_path ./outputs/hnsw_joint.bin --base_fvecs sift_base.fvecs --query_fvecs sift_query.fvecs --meta_index ./outputs/meta.idx --pred_csv ./outputs/query_predicates.csv --out_csv ./outputs/auto.csv\n"
-        << "  ppt_cli eval --gt_csv ./outputs/gt.csv --run_csv ./outputs/post.csv --k 10 --out_dir ./outputs/eval_post\n";
+        << "  ppt_cli metadata_build --meta_csv ./outputs_highsel/object_meta.csv --out_index ./outputs_highsel/meta.idx\n"
+        << "  ppt_cli metadata_eval --meta_csv ./outputs_highsel/object_meta.csv --pred_csv ./outputs_highsel/query_predicates.csv --out_csv ./outputs_highsel/selectivity.csv\n"
+        << "  ppt_cli metadata_eval --meta_index ./outputs_highsel/meta.idx --pred_csv ./outputs_highsel/query_predicates.csv --out_csv ./outputs_highsel/selectivity.csv\n"
+        << "  ppt_cli run --mode ground_truth --base_fvecs sift_base.fvecs --query_fvecs sift_query.fvecs --meta_csv ./outputs_highsel/object_meta.csv --pred_csv ./outputs_highsel/query_predicates.csv --out_csv ./outputs_highsel/gt.csv\n"
+        << "  ppt_cli run --mode pre_filter --base_fvecs sift_base.fvecs --query_fvecs sift_query.fvecs --meta_index ./outputs_highsel/meta.idx --pred_csv ./outputs_highsel/query_predicates.csv --out_csv ./outputs_highsel/pre.csv\n"
+        << "  ppt_cli run --mode post_filter --vector_index faiss_hnsw --vector_index_path ./outputs_highsel/hnsw.faiss --overfetch_k 200 --base_fvecs sift_base.fvecs --query_fvecs sift_query.fvecs --meta_csv ./outputs_highsel/object_meta.csv --pred_csv ./outputs_highsel/query_predicates.csv --out_csv ./outputs_highsel/post.csv\n"
+         << "  ppt_cli run --mode bs --vector_index hnswlib_bs --vector_index_path ./index/hnsw_joint.bin --ef_search 128 --bridge_budget 100 --bridge_alpha 0.6 --bridge_rho 0.15 --bridge_tau 8 --bridge_batch 2 --bridge_p0 8 --bad_beta 0.6 --bad_gamma 0.3 --bad_theta 0.4 --base_fvecs sift_base.fvecs --query_fvecs sift_query.fvecs --meta_index ./outputs_highsel/meta.idx --pred_csv ./outputs_highsel/query_predicates.csv --out_csv ./outputs_highsel/bs.csv\n"
+         << "  ppt_cli run --mode auto --vector_index hnswlib_bs --vector_index_path ./index/hnsw_joint.bin --base_fvecs sift_base.fvecs --query_fvecs sift_query.fvecs --meta_index ./outputs_highsel/meta.idx --pred_csv ./outputs_highsel/query_predicates.csv --out_csv ./outputs_highsel/auto.csv\n"
+        << "  ppt_cli eval --gt_csv ./outputs_highsel/gt.csv --run_csv ./outputs_highsel/post.csv --k 10 --out_dir ./outputs_highsel/eval_post\n";
 }
 
 }  // namespace ppt
@@ -60,9 +58,7 @@ int main(int argc, char** argv) {
         const std::string cmd = argv[1];
         const auto args = ppt::parse_kv_args(argc, argv, 2);
 
-        if (cmd == "prepare") {
-            ppt::cmd_prepare(args);
-        } else if (cmd == "metadata_build") {
+        if (cmd == "metadata_build") {
             ppt::cmd_metadata_build(args);
         } else if (cmd == "metadata_eval") {
             ppt::cmd_metadata_eval(args);

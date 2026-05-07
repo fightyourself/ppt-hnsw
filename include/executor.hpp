@@ -3,11 +3,14 @@
 #include "metadata.hpp"
 #include "vector_index.hpp"
 
+#include <string>
+
 namespace ppt {
 
 struct QueryRunResult {
     int qid = -1;
     float selectivity = 0.0f;
+    std::string chosen_mode;
     double latency_ms = 0.0;
     std::vector<SearchResult> topk;
     int bridge_expansions = 0;
@@ -37,9 +40,9 @@ private:
     int overfetch_k_;
 };
 
-class JointFilterExecutor {
+class BSExecutor {
 public:
-    JointFilterExecutor(int overfetch_k, int bridge_budget)
+    BSExecutor(int overfetch_k, int bridge_budget)
         : overfetch_k_(overfetch_k), bridge_budget_(bridge_budget) {}
 
     QueryRunResult run(

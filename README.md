@@ -1,15 +1,131 @@
-# PPT Hybrid Retrieval System
+# PPT Hybrid Retrieval System (DualStrata)
 
-这个目录是按你当前毕设路线搭建的可扩展代码骨架，覆盖：
+混合检索系统，支持 Pre-Filter、Post-Filter、Bridging Search（BS）和 DualStrata Planner（Auto）模式。
 
-1. 数据准备（为 SIFT 生成结构化属性和查询谓词）
-2. 真值基线（先过滤再精排）
-3. 元数据索引（bitmap + 数值区间索引 + 选择度计算）
-4. Post-Filter / Pre-Filter 基线
-5. 评估统计（导出选择度-召回率、时延-召回率作图数据）
+## 数据集
 
-## 目录结构
+本系统在 SIFT1M 基础上构造五组数据集（详见 `outputs/` 目录）：
+- `low_sel` — 低选择度（σ ≈ 0.01）
+- `med_sel` — 中等选择度（σ ≈ 0.05）
+- `high_sel` — 高选择度（σ ≈ 0.10）
+- `neg_core` — 强负相关（70% 负 / 15% 正 / 15% 中相关）
+- `mixed_sel` — 多粒度标签混合（100/30/10 层次标签）
 
+## 依赖
+
+- 编译器支持 C++17
+- FAISS（可选，位于 `/opt/faiss-avx2`）
+
+## 编译
+
+```bash
+# 默认（使用 hnswlib）
+cmake -S . -B build
+cmake --build build -j"$(nproc)"
+
+# 启用 FAISS
+cmake -S . -B build_faiss \
+  -DUSE_FAISS=ON \
+  -DCMAKE_PREFIX_PATH=/opt/faiss-avx2
+cmake --build build_faiss -j"$(nproc)"
+```
+
+## CLI 命令
+
+```bash
+# 构建元数据索引
+./build/ppt_cli metadata_build \
+  --meta_csv ./outputs_highsel/object_meta.csv \
+  --out_index ./outputs_highsel/meta.idx
+
+# 评估选择度
+./build/ppt_cli metadata_eval \
+  --meta_index ./outputs_highsel/meta.idx \
+  --pred_csv ./outputs_highsel/query_predicates.csv \
+  --out_csv ./outputs_highsel/selectivity.csv
+
+# 运行检索模式（pre_filter / post_filter / bs / auto / ground_truth）
+./build/ppt_cli run \
+  --mode auto \
+  --vector_index hnswlib_joint \
+  --vector_index_path ./index/hnsw_joint.bin \
+  --base_fvecs sift_base.fvecs \
+  --query_fvecs sift_query.fvecs \
+  --meta_index ./outputs_highsel/meta.idx \
+  --pred_csv ./outputs_highsel/query_predicates.csv \
+  --out_csv ./outputs_highsel/auto.csv
+
+# 评估
+./build/ppt_cli eval \
+  --gt_csv ./outputs_highsel/gt.csv \
+  --run_csv ./outputs_highsel/post.csv \
+  --k 10 \
+  --out_dir ./outputs_highsel/eval_post
+```
+
+## 实验结果统一汇总
+
+为避免手工统计口径错误，使用统一脚本：`scripts/summarize_eval.sh`。
+
+统计口径固定为：
+
+- `recall` 使用 `per_query_eval.csv` 第 4 列 `recall_at_k`
+- `latency` 使用 `per_query_eval.csv` 第 3 列 `latency_ms`
+
+常用示例：
+
+```bash
+# 统计 opt_full，并导出长表 CSV
+./scripts/summarize_eval.sh \
+  --base-dir /root/workspace/ppt-hnsw/outputs \
+  --suffix opt_full \
+  --datasets low_sel,med_sel,high_sel,mixed_sel,neg_core \
+  --methods pre_filter,post_filter,bs,auto,acorn \
+  --out-csv /root/workspace/ppt-hnsw/outputs/summary_opt_full.csv
+
+# 统计所有 post_filter 结果（包含不同 suffix），以 markdown 表输出
+./scripts/summarize_eval.sh \
+  --base-dir /root/workspace/ppt-hnsw/outputs \
+  --methods post_filter \
+  --format md
+```
+
+更多参数见：`./scripts/summarize_eval.sh --help` 和 `output_format_spec.md`。
+
+## 数据生成
+
+使用 Python 脚本一次性生成五组实验数据集（`low_sel` / `med_sel` / `high_sel` / `mixed_sel` / `neg_core`）：
+
+```bash
+python3 tools/generate_negcorr_data.py all \
+  --base_fvecs /root/workspace/sift/sift_base.fvecs \
+  --out_dir ./outputs \
+  --query_count 10000 \
+  --topk 10 \
+  --seed 42
+```
+
+每个数据集目录会输出：
+
+- `object_meta.csv`
+- `query.fvecs`
+- `query_predicates.csv`
+- `selectivity_report.csv`
+
+可选参数：
+
+- `--neg_ratio`：控制 `neg_core` 中负相关查询占比（默认 `0.70`）
+- `--max_base_vectors`：仅用于快速 smoke test（例如 `--max_base_vectors 50000`）
+
+## 作图
+
+```bash
+python ./tools/plot_metrics.py \
+  --method_eval pre_filter=./outputs_highsel/eval_pre_full \
+  --method_eval post_filter=./outputs_highsel/eval_post_full \
+  --method_eval joint_filter=./outputs_highsel/eval_joint_adaptive_full \
+  --method_eval auto=./outputs_highsel/eval_auto_new_full \
+  --out_dir ./outputs_highsel/plots
 ```
 ppt-hnsw/
   include/
@@ -33,7 +149,7 @@ ppt-hnsw/
 
 - `IVectorIndex`：向量索引统一接口，支持 `brute` 和 `faiss_hnsw`（编译时打开 `USE_FAISS`）
 - `MetadataIndex`：标签 bitmap + 数值区间检索 + 谓词集合运算
-- Executor 独立：`PreFilterExecutor`、`PostFilterExecutor` 分离，便于后续加 `JointFilterExecutor`
+- Executor 独立：`PreFilterExecutor`、`PostFilterExecutor` 分离，便于后续加 `BSExecutor`
 - CLI 子命令化：`prepare / metadata_build / metadata_eval / run / eval`
 
 ## Ubuntu + FAISS（与你现有环境对齐）

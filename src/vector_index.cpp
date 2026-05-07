@@ -68,13 +68,13 @@ void IVectorIndex::load(const std::string& path) {
     throw std::runtime_error("current vector index does not support load: " + path);
 }
 
-std::vector<SearchResult> IVectorIndex::joint_search(
+std::vector<SearchResult> IVectorIndex::bridging_search(
     const std::vector<float>&,
     int,
-    const JointSearchParams&,
+    const BridgingSearchParams&,
     const Bitmap&,
-    JointSearchStats*) const {
-    throw std::runtime_error("current vector index does not support joint_search");
+    BridgingSearchStats*) const {
+    throw std::runtime_error("current vector index does not support bridging_search");
 }
 
 void BruteForceIndex::build(const std::vector<std::vector<float>>& vectors) { vectors_ = vectors; }
@@ -96,12 +96,12 @@ std::vector<SearchResult> BruteForceIndex::overfetch_search(const std::vector<fl
     return all;
 }
 
-HnswlibJointIndex::HnswlibJointIndex(int M, int ef_construction, int ef_search)
+HnswlibBSIndex::HnswlibBSIndex(int M, int ef_construction, int ef_search)
     : M_(M), ef_construction_(ef_construction), ef_search_(ef_search), dim_(0) {}
 
-HnswlibJointIndex::~HnswlibJointIndex() = default;
+HnswlibBSIndex::~HnswlibBSIndex() = default;
 
-void HnswlibJointIndex::build(const std::vector<std::vector<float>>& vectors) {
+void HnswlibBSIndex::build(const std::vector<std::vector<float>>& vectors) {
     if (vectors.empty()) {
         throw std::runtime_error("empty vector dataset");
     }
@@ -129,11 +129,11 @@ void HnswlibJointIndex::build(const std::vector<std::vector<float>>& vectors) {
     index_ = std::move(index);
 }
 
-std::vector<SearchResult> HnswlibJointIndex::search(const std::vector<float>& query, int k) const {
+std::vector<SearchResult> HnswlibBSIndex::search(const std::vector<float>& query, int k) const {
     return overfetch_search(query, k);
 }
 
-std::vector<SearchResult> HnswlibJointIndex::overfetch_search(const std::vector<float>& query, int overfetch_k) const {
+std::vector<SearchResult> HnswlibBSIndex::overfetch_search(const std::vector<float>& query, int overfetch_k) const {
     auto* idx = static_cast<HnswIndex*>(index_.get());
     if (!idx) {
         throw std::runtime_error("hnswlib index not built");
@@ -154,18 +154,18 @@ std::vector<SearchResult> HnswlibJointIndex::overfetch_search(const std::vector<
     return out;
 }
 
-std::vector<SearchResult> HnswlibJointIndex::joint_search(
+std::vector<SearchResult> HnswlibBSIndex::bridging_search(
     const std::vector<float>& query,
     int k,
-    const JointSearchParams& params,
+    const BridgingSearchParams& params,
     const Bitmap& candidate_bitmap,
-    JointSearchStats* stats) const {
+    BridgingSearchStats* stats) const {
     auto* idx = static_cast<HnswIndex*>(index_.get());
     if (!idx) {
         throw std::runtime_error("hnswlib index not built");
     }
     if (static_cast<int>(query.size()) != dim_) {
-        throw std::runtime_error("query dim mismatch in hnswlib joint search");
+        throw std::runtime_error("query dim mismatch in hnswlib bridging search");
     }
     if (idx->cur_element_count == 0) {
         return {};
@@ -234,8 +234,8 @@ std::vector<SearchResult> HnswlibJointIndex::joint_search(
             return;
         }
         const NodeStats ns = estimate_stats(node);
-        const float score = -dist + params.bad_lambda * ns.pass_rate + params.bad_mu * ns.novelty
-            - params.bad_eta * static_cast<float>(expanded);
+        const float score = -dist + params.bad_beta * ns.pass_rate + params.bad_gamma * ns.novelty
+            - params.bad_theta * static_cast<float>(expanded);
         bad_frontier.push({score, dist, node});
     };
 
@@ -508,7 +508,7 @@ std::vector<SearchResult> HnswlibJointIndex::joint_search(
                 }
 
                 const NodeStats bridge_stat = estimate_stats(bridge_node.id);
-                const float one_hop_scale = std::max(0.0f, std::min(1.0f, params.bridge_beta + bridge_stat.pass_rate));
+                const float one_hop_scale = std::max(0.0f, std::min(1.0f, params.bridge_expand_pass_ratio + bridge_stat.pass_rate));
                 const int one_hop_take = std::max(1, static_cast<int>(params.bridge_top_p0 * one_hop_scale));
 
                 const auto first_hop = list_neighbors(bridge_node.id);
@@ -692,7 +692,7 @@ std::vector<SearchResult> HnswlibJointIndex::joint_search(
     return out;
 }
 
-void HnswlibJointIndex::save(const std::string& path) const {
+void HnswlibBSIndex::save(const std::string& path) const {
     auto* idx = static_cast<HnswIndex*>(index_.get());
     if (!idx) {
         throw std::runtime_error("hnswlib index not built");
@@ -710,7 +710,7 @@ void HnswlibJointIndex::save(const std::string& path) const {
     }
 }
 
-void HnswlibJointIndex::load(const std::string& path) {
+void HnswlibBSIndex::load(const std::string& path) {
     std::ifstream meta(hnsw_meta_path(path), std::ios::binary);
     if (!meta) {
         throw std::runtime_error("missing hnswlib meta file: " + hnsw_meta_path(path));
@@ -826,11 +826,11 @@ std::unique_ptr<IVectorIndex> build_vector_index(const std::unordered_map<std::s
 #endif
     }
 
-    if (mode == "hnswlib_joint") {
+    if (mode == "hnswlib_bs") {
         const int M = arg_int_or(args, "hnsw_M", 32);
         const int efc = arg_int_or(args, "ef_construction", 200);
         const int efs = arg_int_or(args, "ef_search", 64);
-        return std::make_unique<HnswlibJointIndex>(M, efc, efs);
+        return std::make_unique<HnswlibBSIndex>(M, efc, efs);
     }
 
     throw std::runtime_error("unknown --vector_index value: " + mode);

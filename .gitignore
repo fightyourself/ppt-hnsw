@@ -10,6 +10,13 @@
 /outputs/
 /outputs_highsel/
 /outputs_negcorr/
+/outputs_midsel/
+/outputs_corrgrades/
+/tmp_test_data/
+
+# Shared HNSW index (generated binary)
+/index/hnsw_joint.bin
+/index/hnsw_joint.bin.meta
 
 # Binaries and libraries
 *.o
